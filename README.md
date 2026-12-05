@@ -1,53 +1,60 @@
 <p align="center"><img src="assets/logo.svg" width="96" alt="Paste"></p>
 <h1 align="center">Paste</h1>
-<p align="center">Clipboard history for Windows. Search, tags, favorites, automatic categories, masked passwords.</p>
+<p align="center">Clipboard history for Windows. Search, tags, favorites, automatic categories, encrypted history, masked passwords.</p>
 <p align="center">English | <a href="README.tr.md">Türkçe</a></p>
 
 ---
 
 ## Features
 
-- Keeps what you copy: text, images and files (as paths).
-- Opens a compact popup at the cursor with a global shortcut (default `Ctrl+Shift+V`).
-- Choose an item and Paste pastes it into the window you were in. `Ctrl+Enter` only copies it.
-- Search as you type. `#tag` filters by tag.
+- Keeps what you copy: text (with its HTML and RTF formatting), images and files (as paths).
+- Opens a compact popup at the cursor with a global shortcut (default `Ctrl+Shift+V`), from the tray icon, or from the Start Menu.
+- Choose an item and Paste pastes it into the window you were in. `Shift+Enter` pastes plain text without formatting. `Ctrl+Enter` only copies.
+- Search as you type: content, `#tag`, or the name of the program it was copied from.
 - Tags, favorites, and filters for each category.
 - Automatic categories: text, links, code, images, files, paths, emails, colors, numbers.
-- Copying the same thing again moves it to the top instead of adding a duplicate.
-- Passwords from password managers are masked and kept in memory only (see [Privacy](#privacy)).
-- Favorites are never removed by the item limit or by "Clear history".
-- JSON config for the shortcut, item limit, paste behavior, privacy, window size and colors.
-- Hidden startup and Windows autostart. Open it from the Start Menu, Windows Search or a launcher such as [zest](https://github.com/akiciemir/zest).
-- No Tauri and no webview.
+- Large preview of the selected item (`Ctrl+P`): full text, the image, or every file path with missing files marked.
+- Shows which program each item came from. Copies from programs you list are never kept.
+- Pause capture from the menu or the tray.
+- History and images are encrypted with your Windows account (DPAPI).
+- Passwords from password managers are masked, kept in memory only and forgotten after 15 minutes (see [Privacy](#privacy)).
+- Settings screen inside the app (`Ctrl+,`); the same settings live in a JSON file.
+- Copying the same thing again moves it to the top instead of adding a duplicate. Favorites are never removed by the item limit or by "Clear history".
+- Short open, selection and preview animations.
+- Hidden startup and Windows autostart. No Tauri and no webview.
 
 ## Keys
 
 | Key | Action |
 |---|---|
 | `Ctrl+Shift+V` | Open or close the popup |
-| Type | Search. `#work` matches items tagged `work` |
+| Type | Search. `#work` matches items tagged `work`, `chrome` matches items copied from Chrome |
 | `↑` `↓` `PgUp` `PgDn` | Move the selection |
 | `Enter` or click | Paste into the previous window |
+| `Shift+Enter` | Paste as plain text |
 | `Ctrl+Enter` | Copy without pasting |
+| `Ctrl+P` | Show or hide the preview |
 | `Ctrl+D` | Add to or remove from favorites |
 | `Ctrl+T` | Edit tags (comma separated), `Enter` saves |
 | `Ctrl+R` | Show or hide a masked item |
 | `Shift+Delete` | Delete the item |
+| `Ctrl+,` | Settings. `Ctrl+S` saves, `Esc` cancels |
 | `Esc` | Clear the search, then close |
 
-Right-click an item for the same actions. The `⋯` menu opens the config and the data folder, clears the history (favorites stay) and quits Paste.
+Right-click an item for the same actions, plus "Never keep copies from <program>". The `⋯` menu opens settings, pauses capture, toggles the preview, opens the config file and the data folder, clears the history (favorites stay) and quits Paste.
+
+The tray icon opens Paste with a left click. Its right-click menu has Open, Pause capture, Settings and Quit.
 
 ## Privacy
 
-> [!WARNING]
-> History is stored in `%USERPROFILE%\.config\aea\.paste` **without encryption**. Anyone who can read your user folder can read it.
-
-- Many password managers, KeePass and KeePassXC among them, mark the passwords they copy as private (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0`). Paste detects these marks. It shows such items masked (`••••••`) and keeps them **in memory only**. They are never written to disk and are gone when Paste exits.
-- Search does not look inside masked items. It only matches their tags.
+- History and images are stored in `%USERPROFILE%\.config\aea\.paste`, **encrypted with your Windows account** (DPAPI, `history.dat` and `images\*.bin`). Other Windows users and other computers cannot read them. Programs running under your own account can, so this protects against other people and copied disks, not against malware you run.
+- With `encrypt_history: false` the history is stored as plain `history.json` and PNG files. Paste then shows a red warning. Switching the setting converts the existing files.
+- Many password managers, KeePass and KeePassXC among them, mark the passwords they copy as private (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0`). Paste detects these marks. It shows such items masked (`••••••`) and keeps them **in memory only**, so they are never written to disk. They are forgotten `sensitive_ttl_minutes` after their last use (default 15) or when Paste exits. Favorites stay until exit.
+- Search does not look inside masked items. It only matches their tags and source program. Formatting of private items is never kept.
 - When a private item is copied back, Paste copies the private marks with it, so Windows clipboard history and other tools skip it again.
-- A password copied from an app that does not set these marks (for example a plain text file) is stored like any other text. Paste cannot tell that it is a password.
-- `save_sensitive: true` writes private items to `history.json` as well. This is unencrypted. While it is on, Paste shows a red warning.
-- `capture_sensitive: false` stops Paste from keeping private items at all, not even in memory.
+- A password copied from an app that does not set these marks (for example a plain text file) is stored like any other text. Paste cannot tell that it is a password. Add such programs to `ignore_apps`, or pause capture.
+- `save_sensitive: true` writes private items to disk as well (encrypted if `encrypt_history` is on). `capture_sensitive: false` stops Paste from keeping them at all, not even in memory.
+- The source program is the clipboard owner. A few tools (such as `clip.exe`) copy without a window; Paste then records the program in the foreground.
 - Paste shows these points once on first start.
 
 ## Requirements
@@ -71,6 +78,8 @@ Or build from a clone:
 
 The script stops a running copy first, copies `paste.exe` to `%LOCALAPPDATA%\paste`, adds a Start Menu shortcut and the autostart entry, and starts Paste in the background. Options: `-InstallDir <path>`, `-Token <github token>` (or `GH_TOKEN`) for a private repository.
 
+Updating from 0.1: the first start converts `history.json` and the PNG images to the encrypted format. Settings missing from an old `config.json` use their defaults.
+
 ## Uninstall
 
 ```powershell
@@ -90,7 +99,7 @@ Started by hand, Paste shows its popup. Started with `--background` (as autostar
 
 ## Config
 
-Config file, created on first start:
+Settings can be changed in the app (`Ctrl+,`) or in the config file, created on first start:
 
 ```text
 %USERPROFILE%\.config\aea\.paste\config.json
@@ -105,6 +114,11 @@ If the file is missing or invalid, Paste uses defaults and does not crash. A sin
   "paste_on_select": true,
   "capture_sensitive": true,
   "save_sensitive": false,
+  "sensitive_ttl_minutes": 15,
+  "encrypt_history": true,
+  "keep_formatting": true,
+  "ignore_apps": ["keepass.exe"],
+  "tray_icon": true,
   "width": 460,
   "height": 560,
   "background_color": "#16161a",
@@ -114,27 +128,33 @@ If the file is missing or invalid, Paste uses defaults and does not crash. A sin
 }
 ```
 
-`shortcut` takes the modifiers `Win`, `Ctrl`, `Alt`, `Shift` plus one key, for example `Win+Alt+V`. A key without a modifier is accepted only for `F1`–`F24`. Invalid shortcuts fall back to `Ctrl+Shift+V`. If another program already owns the shortcut, Paste still catches it with a keyboard hook for letters, digits and `F1`–`F24`. Some programs use `Ctrl+Shift+V` for "paste as plain text"; while Paste runs, it takes that shortcut, so pick another one if you need it.
+`shortcut` takes the modifiers `Win`, `Ctrl`, `Alt`, `Shift` plus one key, for example `Win+Alt+V`. A key without a modifier is accepted only for `F1`–`F24`. Invalid shortcuts fall back to `Ctrl+Shift+V`. If another program already owns the shortcut, Paste still catches it with a keyboard hook for letters, digits and `F1`–`F24`. Some programs use `Ctrl+Shift+V` for "paste as plain text"; while Paste runs, it takes that shortcut, so pick another one if you need it. A shortcut changed in the settings screen applies at once.
 
 `max_items` is the number of items kept, `1` to `5000`. Favorites do not count toward it. When the limit is reached, the oldest item goes first.
 
 `paste_on_select: false` makes `Enter` and click only copy the item.
 
-`capture_sensitive` and `save_sensitive` are described under [Privacy](#privacy).
+`sensitive_ttl_minutes` is `0` to `10080`; `0` keeps private items until Paste exits. `capture_sensitive`, `save_sensitive` and `encrypt_history` are described under [Privacy](#privacy).
+
+`keep_formatting: false` keeps plain text only.
+
+`ignore_apps` lists executable names, case-insensitive. Copies made in these programs are not kept.
+
+`tray_icon: false` hides the tray icon.
 
 `width` and `height` set the popup size, at least `380` × `360`. `background_color`, `surface_color`, `accent_color` and `text_color` accept `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`; `text_color: null` keeps the theme default.
 
-Restart Paste after editing the config.
+Changes made in the config file apply after a restart; changes made in the settings screen apply at once.
 
 ## Data
 
 ```text
-%USERPROFILE%\.config\aea\.paste\history.json
-%USERPROFILE%\.config\aea\.paste\images\
+%USERPROFILE%\.config\aea\.paste\history.dat     (or history.json without encryption)
+%USERPROFILE%\.config\aea\.paste\images\         (*.bin, or *.png without encryption)
 %USERPROFILE%\.config\aea\.paste\paste.log
 ```
 
-`history.json` stores text, file paths, tags, favorites and times. Copied images are saved as PNG files in `images\`. `paste.log` stores shortcut, clipboard and save errors when they occur. Text larger than 4 MB and images larger than 40 megapixels are skipped.
+The history stores text and its formatting, file paths, tags, favorites, source programs and times. `paste.log` stores shortcut, clipboard and save errors when they occur. A history file that cannot be read (for example one copied from another Windows account) is renamed to `*.unreadable` and Paste starts with an empty history. Text larger than 4 MB, formatting larger than 2 MB and images larger than 40 megapixels are skipped.
 
 ## Autostart
 

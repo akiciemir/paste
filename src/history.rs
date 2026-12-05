@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -49,9 +48,34 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Content {
-    Text { text: String },
-    Image { width: u32, height: u32 },
-    Files { paths: Vec<String> },
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        html: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtf: Option<String>,
+    },
+    Image {
+        width: u32,
+        height: u32,
+    },
+    Files {
+        paths: Vec<String>,
+    },
+}
+
+impl Content {
+    pub fn plain(text: impl Into<String>) -> Content {
+        Content::Text {
+            text: text.into(),
+            html: None,
+            rtf: None,
+        }
+    }
+
+    pub fn has_formatting(&self) -> bool {
+        matches!(self, Content::Text { html, rtf, .. } if html.is_some() || rtf.is_some())
+    }
 }
 
 /// What the clipboard held at one moment. Image pixels are RGBA, row by row, top first.
@@ -60,21 +84,25 @@ pub struct Clip {
     pub content: Content,
     pub rgba: Option<Arc<Vec<u8>>>,
     pub sensitive: bool,
+    /// Executable name of the program that copied it, lowercase.
+    pub source: Option<String>,
 }
 
 impl Clip {
     pub fn text(text: impl Into<String>) -> Clip {
         Clip {
-            content: Content::Text { text: text.into() },
+            content: Content::plain(text),
             rgba: None,
             sensitive: false,
+            source: None,
         }
     }
 
     pub fn hash(&self) -> u64 {
         let mut h = Fnv::new();
         match &self.content {
-            Content::Text { text } => {
+            // Formatting is left out, so the same text copied from two programs is one item.
+            Content::Text { text, .. } => {
                 h.write(b"t");
                 h.write(text.as_bytes());
             }
@@ -128,31 +156,29 @@ pub struct Item {
     pub sensitive: bool,
     pub created: u64,
     pub used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl Item {
-    pub fn image_file(&self) -> Option<String> {
-        matches!(self.content, Content::Image { .. }).then(|| image_file_name(self.hash))
-    }
-
-    /// Text that search may look at. Private items expose only their tags.
+    /// Text that search may look at. Private items expose only their tags and source.
     fn haystack(&self) -> String {
         let mut s = String::new();
         if !self.sensitive {
             match &self.content {
-                Content::Text { text } => s.push_str(text),
+                Content::Text { text, .. } => s.push_str(text),
                 Content::Files { paths } => s.push_str(&paths.join("\n")),
                 Content::Image { width, height } => s.push_str(&format!("{width}x{height}")),
             }
         }
         s.push('\n');
         s.push_str(self.kind.name());
+        if let Some(source) = &self.source {
+            s.push('\n');
+            s.push_str(source);
+        }
         s.to_lowercase()
     }
-}
-
-pub fn image_file_name(hash: u64) -> String {
-    format!("{hash:016x}.png")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,11 +214,8 @@ pub struct Added {
 }
 
 impl History {
-    pub fn load(path: &Path) -> History {
-        let disk: Disk = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+    pub fn from_json(json: &str) -> serde_json::Result<History> {
+        let disk: Disk = serde_json::from_str(json)?;
         let next_id = disk
             .items
             .iter()
@@ -200,12 +223,12 @@ impl History {
             .max()
             .unwrap_or(0)
             .max(disk.next_id);
-        History {
+        Ok(History {
             items: disk.items,
             notice_seen: disk.notice_seen,
             next_id,
             pixels: HashMap::new(),
-        }
+        })
     }
 
     pub fn to_json(&self, save_sensitive: bool) -> String {
@@ -222,22 +245,19 @@ impl History {
         serde_json::to_string_pretty(&disk).unwrap_or_default()
     }
 
-    pub fn save(&self, path: &Path, save_sensitive: bool) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Write then rename, so a crash mid-write never leaves a truncated history.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, self.to_json(save_sensitive))?;
-        std::fs::rename(&tmp, path)
-    }
-
     pub fn add(&mut self, clip: Clip, now: u64) -> Added {
         let hash = clip.hash();
         if let Some(pos) = self.items.iter().position(|i| i.hash == hash) {
             let mut item = self.items.remove(pos);
             item.used = now;
             item.sensitive |= clip.sensitive;
+            // Same text, possibly new formatting: keep the latest copy's formats and source.
+            if matches!(clip.content, Content::Text { .. }) {
+                item.content = clip.content;
+            }
+            if clip.source.is_some() {
+                item.source = clip.source;
+            }
             let id = item.id;
             self.items.insert(0, item);
             if let Some(rgba) = clip.rgba {
@@ -249,7 +269,7 @@ impl History {
             };
         }
         let kind = match &clip.content {
-            Content::Text { text } => categorize(text),
+            Content::Text { text, .. } => categorize(text),
             Content::Image { .. } => Kind::Image,
             Content::Files { .. } => Kind::Files,
         };
@@ -271,6 +291,7 @@ impl History {
                 sensitive: clip.sensitive,
                 created: now,
                 used: now,
+                source: clip.source,
             },
         );
         Added { id, new_image }
@@ -320,6 +341,34 @@ impl History {
             }
             !hit
         });
+        self.orphans(removed)
+    }
+
+    /// Forgets private items unused for `ttl` seconds. Favorites stay.
+    /// Returns how many went, and image hashes nothing uses any more.
+    pub fn expire_sensitive(&mut self, now: u64, ttl: u64) -> (usize, Vec<u64>) {
+        let before = self.items.len();
+        let mut removed = Vec::new();
+        self.items.retain(|i| {
+            let expired = i.sensitive && !i.favorite && now.saturating_sub(i.used) >= ttl;
+            if expired {
+                removed.push(i.hash);
+            }
+            !expired
+        });
+        let count = before - self.items.len();
+        (count, self.orphans(removed))
+    }
+
+    /// Drops every private item, for when the user stops capturing them.
+    pub fn drop_sensitive(&mut self) -> Vec<u64> {
+        let removed = self
+            .items
+            .iter()
+            .filter(|i| i.sensitive)
+            .map(|i| i.hash)
+            .collect();
+        self.items.retain(|i| !i.sensitive);
         self.orphans(removed)
     }
 
@@ -526,6 +575,7 @@ mod tests {
             },
             rgba: Some(Arc::new(vec![1, 2, 3, 255])),
             sensitive: false,
+            source: None,
         };
         let hash = img.hash();
         let added = h.add(img, 1);
@@ -538,35 +588,73 @@ mod tests {
         assert_eq!(orphans, vec![hash]);
         assert!(h.pixels.is_empty());
         let texts: Vec<_> = h.items.iter().map(|i| i.content.clone()).collect();
-        assert_eq!(
-            texts,
-            ["y", "x", "fav"]
-                .map(|t| Content::Text { text: t.into() })
-                .to_vec()
-        );
+        assert_eq!(texts, ["y", "x", "fav"].map(Content::plain).to_vec());
         h.clear();
         assert_eq!(h.items.len(), 1);
         assert!(h.items[0].favorite);
     }
 
     #[test]
-    fn sensitive_items_stay_off_disk_unless_allowed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history.json");
+    fn sensitive_items_stay_out_of_json_unless_allowed() {
         let mut h = History::default();
         h.add(Clip::text("public"), 1);
         let mut secret = Clip::text("hunter2");
         secret.sensitive = true;
         h.add(secret, 2);
-        h.save(&path, false).unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw.contains("hunter2"));
-        assert_eq!(History::load(&path).items.len(), 1);
-        h.save(&path, true).unwrap();
-        let loaded = History::load(&path);
+        let json = h.to_json(false);
+        assert!(!json.contains("hunter2"));
+        assert_eq!(History::from_json(&json).unwrap().items.len(), 1);
+        let loaded = History::from_json(&h.to_json(true)).unwrap();
         assert_eq!(loaded.items.len(), 2);
         assert!(loaded.items[0].sensitive);
         assert_eq!(loaded.next_id, 2);
+    }
+
+    #[test]
+    fn reads_v1_json() {
+        let v1 = r#"{"notice_seen":true,"next_id":3,"items":[{"id":2,"hash":7,
+            "content":{"type":"text","text":"hi"},"kind":"text","tags":["a"],
+            "favorite":true,"sensitive":false,"created":1,"used":2}]}"#;
+        let h = History::from_json(v1).unwrap();
+        assert!(h.notice_seen);
+        assert_eq!(h.items[0].content, Content::plain("hi"));
+        assert_eq!(h.items[0].source, None);
+        assert!(!h.to_json(false).contains("html"));
+    }
+
+    #[test]
+    fn same_text_keeps_one_item_with_latest_formatting() {
+        let mut h = History::default();
+        h.add(Clip::text("hello"), 1);
+        let mut rich = Clip::text("hello");
+        rich.content = Content::Text {
+            text: "hello".into(),
+            html: Some("<b>hello</b>".into()),
+            rtf: None,
+        };
+        rich.source = Some("winword.exe".into());
+        h.add(rich, 2);
+        assert_eq!(h.items.len(), 1);
+        assert!(h.items[0].content.has_formatting());
+        assert_eq!(h.search("winword", Filter::All), vec![0]);
+    }
+
+    #[test]
+    fn private_items_expire_unless_favorite() {
+        let mut h = History::default();
+        let mut a = Clip::text("old-secret");
+        a.sensitive = true;
+        h.add(a, 0);
+        let mut b = Clip::text("fav-secret");
+        b.sensitive = true;
+        let fav = h.add(b, 0).id;
+        h.get_mut(fav).unwrap().favorite = true;
+        h.add(Clip::text("public"), 0);
+        assert_eq!(h.expire_sensitive(50, 60).0, 0);
+        assert_eq!(h.expire_sensitive(60, 60).0, 1);
+        assert_eq!(h.items.len(), 2);
+        h.drop_sensitive();
+        assert_eq!(h.items.len(), 1);
     }
 
     #[test]

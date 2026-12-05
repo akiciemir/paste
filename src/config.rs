@@ -14,6 +14,7 @@ pub const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+V";
 pub const MIN_SIZE: [f32; 2] = [380.0, 360.0];
 const MAX_SIDE: f32 = 3000.0;
 pub const MAX_ITEMS_LIMIT: usize = 5000;
+pub const MAX_TTL_MINUTES: u32 = 7 * 24 * 60;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Config {
@@ -23,8 +24,17 @@ pub struct Config {
     pub paste_on_select: bool,
     /// Keep copies that password managers mark as private (masked, in memory only).
     pub capture_sensitive: bool,
-    /// Also write those private copies to history.json. Unencrypted.
+    /// Also write those private copies to disk.
     pub save_sensitive: bool,
+    /// Private items are forgotten this many minutes after their last use. 0 keeps them until exit.
+    pub sensitive_ttl_minutes: u32,
+    /// Encrypt history and images with the Windows account (DPAPI).
+    pub encrypt_history: bool,
+    /// Keep HTML and RTF next to plain text so formatting survives a paste.
+    pub keep_formatting: bool,
+    /// Executable names whose copies are never kept, for example `keepass.exe`.
+    pub ignore_apps: Vec<String>,
+    pub tray_icon: bool,
     pub width: f32,
     pub height: f32,
     pub background_color: String,
@@ -41,6 +51,11 @@ impl Default for Config {
             paste_on_select: true,
             capture_sensitive: true,
             save_sensitive: false,
+            sensitive_ttl_minutes: 15,
+            encrypt_history: true,
+            keep_formatting: true,
+            ignore_apps: Vec::new(),
+            tray_icon: true,
             width: 460.0,
             height: 560.0,
             background_color: "#16161a".to_string(),
@@ -74,6 +89,14 @@ impl Config {
             paste_on_select: field(&obj, "paste_on_select").unwrap_or(d.paste_on_select),
             capture_sensitive: field(&obj, "capture_sensitive").unwrap_or(d.capture_sensitive),
             save_sensitive: field(&obj, "save_sensitive").unwrap_or(d.save_sensitive),
+            sensitive_ttl_minutes: field::<u32>(&obj, "sensitive_ttl_minutes")
+                .map_or(d.sensitive_ttl_minutes, |v| v.min(MAX_TTL_MINUTES)),
+            encrypt_history: field(&obj, "encrypt_history").unwrap_or(d.encrypt_history),
+            keep_formatting: field(&obj, "keep_formatting").unwrap_or(d.keep_formatting),
+            ignore_apps: field::<Vec<String>>(&obj, "ignore_apps").map_or(d.ignore_apps, |apps| {
+                clean_apps(apps.iter().map(String::as_str))
+            }),
+            tray_icon: field(&obj, "tray_icon").unwrap_or(d.tray_icon),
             width: number("width").map_or(d.width, |v| v.clamp(MIN_SIZE[0], MAX_SIDE)),
             height: number("height").map_or(d.height, |v| v.clamp(MIN_SIZE[1], MAX_SIDE)),
             background_color: color("background_color").unwrap_or(d.background_color),
@@ -84,12 +107,21 @@ impl Config {
     }
 
     pub fn save_default(path: &Path) -> std::io::Result<()> {
+        Config::default().save(path)
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json =
-            serde_json::to_string_pretty(&Config::default()).map_err(std::io::Error::other)?;
-        std::fs::write(path, json)
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn ignores(&self, app: &str) -> bool {
+        self.ignore_apps.iter().any(|a| a.eq_ignore_ascii_case(app))
     }
 
     pub fn background(&self) -> Color32 {
@@ -107,6 +139,20 @@ impl Config {
     pub fn text(&self) -> Option<Color32> {
         self.text_color.as_deref().and_then(parse_color)
     }
+}
+
+/// Lowercase executable names, one per entry, without blanks or duplicates.
+pub fn clean_apps<'a>(apps: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for app in apps
+        .map(|a| a.trim().to_lowercase())
+        .filter(|a| !a.is_empty())
+    {
+        if !out.contains(&app) {
+            out.push(app);
+        }
+    }
+    out
 }
 
 /// Parses `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa`.
@@ -134,6 +180,7 @@ pub struct AppPaths {
     pub data_dir: PathBuf,
     pub config_file: PathBuf,
     pub history_file: PathBuf,
+    pub history_encrypted_file: PathBuf,
     pub images_dir: PathBuf,
     pub log_file: PathBuf,
 }
@@ -153,6 +200,7 @@ impl AppPaths {
         AppPaths {
             config_file: data_dir.join("config.json"),
             history_file: data_dir.join("history.json"),
+            history_encrypted_file: data_dir.join("history.dat"),
             images_dir: data_dir.join("images"),
             log_file: data_dir.join("paste.log"),
             data_dir,
@@ -236,6 +284,16 @@ mod tests {
         assert_eq!(c.capture_sensitive, d.capture_sensitive);
         assert_eq!(c.width, d.width);
         assert_eq!(c.accent(), Color32::from_rgb(255, 0, 0));
+        std::fs::write(
+            &path,
+            r#"{"sensitive_ttl_minutes":999999,"ignore_apps":[" KeePass.exe ","keepass.exe",""],"encrypt_history":false}"#,
+        )
+        .unwrap();
+        let c = Config::load(&path);
+        assert_eq!(c.sensitive_ttl_minutes, MAX_TTL_MINUTES);
+        assert_eq!(c.ignore_apps, vec!["keepass.exe"]);
+        assert!(c.ignores("KEEPASS.EXE") && !c.ignores("chrome.exe"));
+        assert!(!c.encrypt_history);
         let saved = dir.path().join("sub").join("c.json");
         Config::save_default(&saved).unwrap();
         assert_eq!(Config::load(&saved), Config::default());

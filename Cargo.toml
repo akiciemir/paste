@@ -1,8 +1,8 @@
 [package]
 name = "paste"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Clipboard history for Windows with search, tags, favorites, categories and masked, memory-only passwords."
+description = "Clipboard history for Windows with search, tags, favorites, categories, DPAPI-encrypted storage and masked, memory-only passwords."
 license = "GPL-3.0-only"
 repository = "https://github.com/akiciemir/paste"
 
@@ -17,6 +17,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

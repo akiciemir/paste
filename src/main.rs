@@ -1,10 +1,8 @@
 #![windows_subsystem = "windows"]
 
-use global_hotkey::GlobalHotKeyManager;
-
-use paste::config::{AppPaths, Config, DEFAULT_SHORTCUT, MIN_SIZE, append_line, parse_hotkey};
+use paste::config::{AppPaths, Config, DEFAULT_SHORTCUT, MIN_SIZE, append_line};
+use paste::hotkeys::Hotkeys;
 use paste::instance::{self, BACKGROUND_ARG};
-use paste::shortcut_hook::ShortcutHook;
 use paste::ui::PasteApp;
 
 fn main() {
@@ -18,34 +16,19 @@ fn main() {
         let _ = Config::save_default(&paths.config_file);
     }
     let config = Config::load(&paths.config_file);
-    let log = |message: &str| {
-        let _ = append_line(&paths.log_file, message);
+    let log_file = paths.log_file.clone();
+    let log = move |message: &str| {
+        let _ = append_line(&log_file, message);
     };
 
-    let hotkey = parse_hotkey(&config.shortcut).or_else(|| {
+    let mut hotkeys = Hotkeys::new(&log);
+    if !hotkeys.set(&config.shortcut, &log) {
         log(&format!(
             "invalid shortcut {:?}, using {DEFAULT_SHORTCUT}",
             config.shortcut
         ));
-        parse_hotkey(DEFAULT_SHORTCUT)
-    });
-    let manager = GlobalHotKeyManager::new()
-        .inspect_err(|err| log(&format!("hotkey manager failed: {err}")))
-        .ok();
-    let hotkey_ok = match (&manager, hotkey) {
-        (Some(manager), Some(hotkey)) => manager
-            .register(hotkey)
-            .inspect_err(|err| log(&format!("registering {} failed: {err}", config.shortcut)))
-            .is_ok(),
-        _ => false,
-    };
-    let shortcut_hook = match hotkey {
-        Some(hotkey) if !hotkey_ok => ShortcutHook::install(hotkey)
-            .inspect_err(|err| log(&format!("shortcut hook failed: {err}")))
-            .ok(),
-        _ => None,
-    };
-    let hotkey_ok = hotkey_ok || shortcut_hook.is_some();
+        hotkeys.set(DEFAULT_SHORTCUT, &log);
+    }
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("Paste")
@@ -74,11 +57,9 @@ fn main() {
                 cc,
                 config,
                 paths,
-                hotkey_ok,
+                hotkeys,
                 !background,
             )))
         }),
     );
-    drop(manager);
-    drop(shortcut_hook);
 }

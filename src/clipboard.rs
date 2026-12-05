@@ -3,15 +3,19 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL,
@@ -19,7 +23,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::DragQueryFileW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    HWND_MESSAGE, MSG, RegisterClassW, SetForegroundWindow, WNDCLASSW,
+    GetWindowThreadProcessId, MSG, PostMessageW, RegisterClassW, SetForegroundWindow,
+    TranslateMessage, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::history::{Clip, Content};
@@ -32,17 +37,44 @@ const VK_V: u16 = 0x56;
 /// Larger copies (a whole log file, say) are skipped to keep history.json small.
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PIXELS: u64 = 40_000_000;
+/// HTML and RTF beyond this are dropped; the plain text is still kept.
+const MAX_FORMAT_BYTES: usize = 2 * 1024 * 1024;
 
 static CHANGED: AtomicBool = AtomicBool::new(false);
 static OWN_SEQ: AtomicU32 = AtomicU32::new(0);
 static OWNER: AtomicIsize = AtomicIsize::new(0);
+static PAUSED: AtomicBool = AtomicBool::new(false);
 static NOTIFY: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+pub fn paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
+pub fn set_paused(paused: bool) {
+    PAUSED.store(paused, Ordering::Relaxed);
+}
+
+/// Wakes the UI thread.
+pub fn notify() {
+    if let Some(notify) = NOTIFY.get() {
+        notify();
+    }
+}
+
+/// Posts a message to the hidden window, which also owns the tray icon.
+pub fn post(msg: u32, wparam: usize) {
+    let hwnd = OWNER.load(Ordering::Relaxed) as HWND;
+    if !hwnd.is_null() {
+        unsafe { PostMessageW(hwnd, msg, wparam, 0) };
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Watches the clipboard from a hidden message-only window on its own thread.
+/// Watches the clipboard from a hidden window on its own thread. The window is a real
+/// top-level one, not message-only, so it also hears Explorer restart for the tray icon.
 pub fn start_listener(notify: impl Fn() + Send + Sync + 'static) -> io::Result<()> {
     let _ = NOTIFY.set(Box::new(notify));
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -56,15 +88,15 @@ pub fn start_listener(notify: impl Fn() + Send + Sync + 'static) -> io::Result<(
         unsafe { RegisterClassW(&wc) };
         let hwnd = unsafe {
             CreateWindowExW(
-                0,
+                WS_EX_TOOLWINDOW,
                 class.as_ptr(),
                 std::ptr::null(),
+                WS_POPUP,
                 0,
                 0,
                 0,
                 0,
-                0,
-                HWND_MESSAGE,
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 module,
                 std::ptr::null(),
@@ -75,10 +107,14 @@ pub fn start_listener(notify: impl Fn() + Send + Sync + 'static) -> io::Result<(
             return;
         }
         OWNER.store(hwnd as isize, Ordering::Relaxed);
+        crate::tray::init(hwnd);
         let _ = tx.send(Ok(()));
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
-            unsafe { DispatchMessageW(&msg) };
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     });
     rx.recv()
@@ -88,10 +124,11 @@ pub fn start_listener(notify: impl Fn() + Send + Sync + 'static) -> io::Result<(
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CLIPBOARDUPDATE {
         CHANGED.store(true, Ordering::Relaxed);
-        if let Some(notify) = NOTIFY.get() {
-            notify();
-        }
+        notify();
         return 0;
+    }
+    if let Some(result) = crate::tray::handle(hwnd, msg, wp, lp) {
+        return result;
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
@@ -159,9 +196,81 @@ fn is_sensitive() -> bool {
     available(history) && data(history).is_some_and(|b| b.len() >= 4 && b[..4] == [0, 0, 0, 0])
 }
 
-pub fn read(capture_sensitive: bool) -> Option<Clip> {
+/// Executable name (lowercase) of the program that put the current data on the clipboard.
+/// Programs that open the clipboard without a window leave no owner; the foreground window
+/// is the best guess then, since copying is almost always done in the active window.
+pub fn source_app() -> Option<String> {
+    let pid = source_pid()?;
+    if pid == unsafe { GetCurrentProcessId() } {
+        return Some(SELF.to_string());
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+    };
+    unsafe { CloseHandle(process) };
+    if ok == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    Some(file_name(&path).to_lowercase())
+}
+
+/// Marks data Paste put on the clipboard itself.
+const SELF: &str = "\0paste";
+
+fn source_pid() -> Option<u32> {
+    let mut hwnd = unsafe { GetClipboardOwner() };
+    if hwnd.is_null() {
+        hwnd = unsafe { GetForegroundWindow() };
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (pid != 0).then_some(pid)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// A registered text format, without the trailing nul; `None` when missing, too big or not UTF-8.
+fn text_format(name: &str) -> Option<String> {
+    let id = format_id(name);
+    if !available(id) {
+        return None;
+    }
+    let mut bytes = data(id)?;
+    if let Some(end) = bytes.iter().position(|b| *b == 0) {
+        bytes.truncate(end);
+    }
+    if bytes.is_empty() || bytes.len() > MAX_FORMAT_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+pub struct ReadOptions<'a> {
+    pub capture_sensitive: bool,
+    pub keep_formatting: bool,
+    /// Returns true for executable names whose copies must not be kept.
+    pub ignore: &'a dyn Fn(&str) -> bool,
+}
+
+pub fn read(options: &ReadOptions) -> Option<Clip> {
+    let source = source_app();
+    // Our own writes are normally skipped by sequence number; this also covers the race
+    // where another change lands between our write and the sequence check.
+    if source.as_deref() == Some(SELF) || source.as_deref().is_some_and(options.ignore) {
+        return None;
+    }
     let _open = Open::new()?;
     let sensitive = is_sensitive();
+    let capture_sensitive = options.capture_sensitive;
     if sensitive && !capture_sensitive {
         return None;
     }
@@ -183,7 +292,13 @@ pub fn read(capture_sensitive: bool) -> Option<Clip> {
         if text.trim().is_empty() {
             return None;
         }
-        (Content::Text { text }, None)
+        let formatted = options.keep_formatting && !sensitive;
+        let (html, rtf) = if formatted {
+            (text_format("HTML Format"), text_format("Rich Text Format"))
+        } else {
+            (None, None)
+        };
+        (Content::Text { text, html, rtf }, None)
     } else if available(CF_DIB) {
         let (width, height, rgba) = dib_to_rgba(&data(CF_DIB)?)?;
         (Content::Image { width, height }, Some(Arc::new(rgba)))
@@ -194,6 +309,7 @@ pub fn read(capture_sensitive: bool) -> Option<Clip> {
         content,
         rgba,
         sensitive,
+        source,
     })
 }
 
@@ -238,15 +354,26 @@ fn set(format: u32, bytes: &[u8]) -> bool {
 
 /// Puts an item back on the clipboard. Private items keep their private markers,
 /// so Windows clipboard history and other tools skip them again.
-pub fn write(content: &Content, rgba: Option<&[u8]>, sensitive: bool) -> bool {
+/// With `plain`, only the text goes back, without its HTML or RTF.
+pub fn write(content: &Content, rgba: Option<&[u8]>, sensitive: bool, plain: bool) -> bool {
     let Some(_open) = Open::new() else {
         return false;
     };
     unsafe { EmptyClipboard() };
     let ok = match content {
-        Content::Text { text } => {
+        Content::Text { text, html, rtf } => {
             let bytes: Vec<u8> = wide(text).iter().flat_map(|u| u.to_le_bytes()).collect();
-            set(CF_UNICODETEXT, &bytes)
+            let ok = set(CF_UNICODETEXT, &bytes);
+            if !plain {
+                for (name, value) in [("HTML Format", html), ("Rich Text Format", rtf)] {
+                    if let Some(value) = value {
+                        let mut bytes = value.as_bytes().to_vec();
+                        bytes.push(0);
+                        set(format_id(name), &bytes);
+                    }
+                }
+            }
+            ok
         }
         Content::Image { width, height } => {
             rgba.is_some_and(|px| set(CF_DIB, &rgba_to_dib(*width, *height, px)))
@@ -422,6 +549,12 @@ mod tests {
     fn zero_alpha_means_opaque() {
         let dib = rgba_to_dib(1, 1, &[10, 20, 30, 0]);
         assert_eq!(dib_to_rgba(&dib).unwrap().2, vec![10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn file_names() {
+        assert_eq!(file_name("C:\\Program Files\\App\\App.EXE"), "App.EXE");
+        assert_eq!(file_name("app.exe"), "app.exe");
     }
 
     #[test]

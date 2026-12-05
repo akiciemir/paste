@@ -1,6 +1,9 @@
 pub mod clipboard;
 pub mod config;
 pub mod history;
+pub mod hotkeys;
 pub mod instance;
 pub mod shortcut_hook;
+pub mod storage;
+pub mod tray;
 pub mod ui;
