@@ -1,6 +1,6 @@
 [package]
 name = "paste"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Clipboard history for Windows with search, tags, favorites, categories, DPAPI-encrypted storage and masked, memory-only passwords."
 license = "GPL-3.0-only"
